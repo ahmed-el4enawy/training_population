@@ -65,7 +65,7 @@ python -m venv .venv
 .\.venv\Scripts\activate
 
 # Install required dependencies
-pip install torch numpy scipy scikit-learn pandas h5py
+pip install torch numpy scipy scikit-learn pandas
 ```
 
 ### 2. Run Test Suite
@@ -147,13 +147,10 @@ training_population/
 ├── hpc_prepare_cache.sh         # Slurm pre-caching script
 ├── models/
 │   └── PopulationModel/         # Trained weights & official RobustScaler artifacts
-├── tests/                       # Complete unit and integration test suite (19 tests)
+├── tests/                       # Complete unit and integration test suite (21 tests)
 ├── scripts/                     # Standalone verification, evaluation, and reference tools
 │   ├── evaluate_sim002_test_adapter.py
-│   ├── read_dataset.py
-│   ├── merge_parts.py
-│   ├── check_rare_subset.py
-│   └── hpc_check_rare.sh
+│   └── read_dataset.py
 ├── reports/                     # Audit, verification, and evaluation evidence
 │   ├── dataset_integrity/       # Full 5,010-file census audit report and JSON results
 │   └── sim002_test/             # Held-out SIM002 TEST clinical evaluation report & reference PDF
