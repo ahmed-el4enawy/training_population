@@ -39,10 +39,11 @@ else
 fi
 echo "Using Python: $PYTHON_BIN ($($PYTHON_BIN --version))"
 
+# Write to dedicated corrected output filenames so prior EVALUATION_RESULTS.json / EVALUATION_REPORT.md are preserved untouched
 "$PYTHON_BIN" -u evaluate_population_model.py \
     --checkpoint models/PopulationModel_v2/population_model_trained.pt \
     --scaler-dir models/PopulationModel_v2 \
     --dataset-dir "$DATASET_DIR" \
     --cache-dir "$CACHE_DIR" \
-    --output-json EVALUATION_RESULTS.json \
-    --output-report EVALUATION_REPORT.md "$@"
+    --output-json EVALUATION_RESULTS_CORRECTED.json \
+    --output-report EVALUATION_REPORT_CORRECTED.md "$@"
