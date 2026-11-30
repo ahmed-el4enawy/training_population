@@ -2,7 +2,72 @@ import argparse
 import sys
 import numpy as np
 import h5py
-from train_population_model import get_splits
+
+PAPER_TRAIN_TRACES = 27_720
+PAPER_VAL_TRACES = 9_240
+PAPER_TEST_TRACES = 9_240
+SEED = 0
+
+
+def _select_grouped_trace_subset(split_idx, day_ids_all, target_count, seed):
+    """Select whole 7-day meal-scenario groups up to the paper-scale trace count."""
+    split_idx = np.asarray(split_idx, dtype=np.int64)
+    if len(split_idx) <= target_count:
+        return np.sort(split_idx)
+
+    keys = np.sort(day_ids_all[split_idx], axis=1)
+    _, inverse = np.unique(keys, axis=0, return_inverse=True)
+
+    order = np.argsort(inverse, kind="stable")
+    counts = np.bincount(inverse)
+    starts = np.concatenate(([0], np.cumsum(counts)))
+
+    rng = np.random.RandomState(seed)
+    group_order = rng.permutation(len(counts))
+
+    selected_groups = []
+    selected_count = 0
+    for g in group_order:
+        c = int(counts[g])
+        if selected_count + c <= target_count:
+            selected_groups.append(int(g))
+            selected_count += c
+            if selected_count == target_count:
+                break
+
+    if selected_count == 0:
+        raise RuntimeError("Paper-scale group selection produced no traces.")
+
+    selected_parts = [split_idx[order[int(starts[g]):int(starts[g + 1])]] for g in selected_groups]
+    chosen = np.sort(np.concatenate(selected_parts))
+    if target_count - len(chosen) > int(counts.max()):
+        raise RuntimeError(
+            f"Could not form a close grouped subset: target={target_count}, selected={len(chosen)}"
+        )
+    return chosen
+
+
+def get_splits(path, max_train=None, max_val=None):
+    """Legacy HDF5/MAT grouped split loader retained for standalone rare-subset audits."""
+    with h5py.File(path, "r") as f:
+        split_id = np.asarray(f["dataset_split_id"][()]).reshape(-1)
+        day_ids = np.asarray(f["dataset_day_ids"][()])
+        if day_ids.shape[0] == 7:
+            day_ids = day_ids.T
+
+    train_all = np.where(split_id == 0)[0]
+    val_all = np.where(split_id == 1)[0]
+    test_all = np.where(split_id == 2)[0]
+
+    train_idx = _select_grouped_trace_subset(train_all, day_ids, PAPER_TRAIN_TRACES, SEED + 101)
+    val_idx = _select_grouped_trace_subset(val_all, day_ids, PAPER_VAL_TRACES, SEED + 102)
+    test_idx = _select_grouped_trace_subset(test_all, day_ids, PAPER_TEST_TRACES, SEED + 103)
+
+    if max_train is not None:
+        train_idx = train_idx[:max_train]
+    if max_val is not None:
+        val_idx = val_idx[:max_val]
+    return train_idx, val_idx, test_idx
 
 def print_split_stats(name, selected_idx, orig_idx, is_rare_full):
     selected = len(selected_idx)

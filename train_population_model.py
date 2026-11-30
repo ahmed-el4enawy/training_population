@@ -35,7 +35,6 @@ if str(T1DSIM_AI_SRC) not in sys.path:
 
 from t1dsim_ai.population_model import CGMOHSUSimStateSpaceModel_V2
 from t1dsim_ai.options import n_neurons_pop
-from t1dsim_ai.utils.preprocess import scale_inverse_Q1
 from packed_population_model import PackedPopulationModel
 from dataset_pipeline import (
     STATE_ORDER,
@@ -166,7 +165,7 @@ class FramedWindowSampler:
         self.pairs = np.stack([scenario_grid.ravel(), start_grid.ravel()], axis=1).astype(np.int32)
 
         self.rng = np.random.RandomState(seed)
-        if max_sequences is not None and len(self.pairs) > max_sequences:
+        if max_sequences is not None and max_sequences > 0 and len(self.pairs) > max_sequences:
             chosen = self.rng.choice(len(self.pairs), size=int(max_sequences), replace=False)
             self.pairs = self.pairs[chosen]
 
@@ -346,6 +345,11 @@ def train(
             scaler_states = load(fh)
         with open(ref_si_path, "rb") as fh:
             scaler_inputs = load(fh)
+        # Keep output_dir self-contained so evaluation scripts can use --scaler-dir <output_dir>
+        with open(scaler_states_path, "wb") as fh:
+            dump(scaler_states, fh)
+        with open(scaler_inputs_path, "wb") as fh:
+            dump(scaler_inputs, fh)
     elif scaler_states_path.exists() and scaler_inputs_path.exists():
         print(f"Loading existing fitted scalers from {output_dir}...")
         with open(scaler_states_path, "rb") as fh:
@@ -358,23 +362,46 @@ def train(
         scaler_states = fit_robust_scaler_memmap(x_raw)
         scaler_inputs = fit_robust_scaler_memmap(u_raw)
 
-        with open(scaler_states_path, "wb") as fh:
+        tmp_ss = scaler_states_path.with_suffix(".pkl.tmp")
+        tmp_si = scaler_inputs_path.with_suffix(".pkl.tmp")
+        with open(tmp_ss, "wb") as fh:
             dump(scaler_states, fh)
-        with open(scaler_inputs_path, "wb") as fh:
+        with open(tmp_si, "wb") as fh:
             dump(scaler_inputs, fh)
+        os.replace(tmp_ss, scaler_states_path)
+        os.replace(tmp_si, scaler_inputs_path)
         print(f"  -> Saved scalers atomically to {output_dir}")
 
     # 3. Memory-mapped scaled arrays
-    # Check if pre-scaled cache exists, otherwise scale in place into scaled dat files
+    # Check if pre-scaled cache exists and matches active scalers/shapes
     scaled_train_x_path = cache_dir / "TRAIN_states_scaled.dat"
     scaled_train_u_path = cache_dir / "TRAIN_inputs_scaled.dat"
     scaled_val_x_path = cache_dir / "VAL_states_scaled.dat"
     scaled_val_u_path = cache_dir / "VAL_inputs_scaled.dat"
+    scaled_meta_path = cache_dir / "scaled_meta.json"
 
     train_rows = manifest["shapes"]["TRAIN_states"][0]
     val_rows = manifest["shapes"]["VAL_states"][0]
 
-    if not scaled_train_x_path.exists() or force_cache_rebuild:
+    expected_scaled_meta = {
+        "train_rows": int(train_rows),
+        "val_rows": int(val_rows),
+        "states_center": [float(v) for v in scaler_states.center_],
+        "states_scale": [float(v) for v in scaler_states.scale_],
+        "inputs_center": [float(v) for v in scaler_inputs.center_],
+        "inputs_scale": [float(v) for v in scaler_inputs.scale_],
+    }
+    scaled_meta_matches = False
+    if scaled_meta_path.exists() and not force_cache_rebuild:
+        try:
+            with open(scaled_meta_path, "r", encoding="utf-8") as fh:
+                scaled_meta_matches = (json.load(fh) == expected_scaled_meta)
+        except Exception:
+            scaled_meta_matches = False
+
+    rebuild_scaled = force_cache_rebuild or not scaled_meta_matches
+
+    if rebuild_scaled or not scaled_train_x_path.exists() or not scaled_train_u_path.exists():
         print("Creating pre-scaled TRAIN memory maps...")
         raw_x_train, raw_u_train, _ = load_cached_split(cache_dir, "TRAIN", mode="r")
         x_scaled = np.memmap(scaled_train_x_path, dtype=np.float32, mode="w+", shape=(train_rows, 10))
@@ -388,8 +415,9 @@ def train(
             u_scaled[s:e] = scaler_inputs.transform(raw_u_train[s:e]).astype(np.float32)
         x_scaled.flush()
         u_scaled.flush()
+        del x_scaled, u_scaled
 
-    if not scaled_val_x_path.exists() or force_cache_rebuild:
+    if rebuild_scaled or not scaled_val_x_path.exists() or not scaled_val_u_path.exists():
         print("Creating pre-scaled VAL memory maps...")
         raw_x_val, raw_u_val, _ = load_cached_split(cache_dir, "VAL", mode="r")
         xv_scaled = np.memmap(scaled_val_x_path, dtype=np.float32, mode="w+", shape=(val_rows, 10))
@@ -402,6 +430,13 @@ def train(
             uv_scaled[s:e] = scaler_inputs.transform(raw_u_val[s:e]).astype(np.float32)
         xv_scaled.flush()
         uv_scaled.flush()
+        del xv_scaled, uv_scaled
+
+    if rebuild_scaled or not scaled_meta_path.exists():
+        tmp_meta = scaled_meta_path.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as fh:
+            json.dump(expected_scaled_meta, fh, indent=2)
+        os.replace(tmp_meta, scaled_meta_path)
 
     if prepare_cache_only:
         print("PREPARE_CACHE_ONLY completed successfully. Cache and scalers are ready.")
@@ -476,7 +511,7 @@ def train(
 
         np.random.set_state(ckpt["numpy_rng_state"])
         torch.set_rng_state(ckpt["torch_cpu_rng_state"])
-        if DEVICE.type == "cuda":
+        if DEVICE.type == "cuda" and ckpt.get("torch_cuda_rng_state") is not None:
             torch.cuda.set_rng_state(ckpt["torch_cuda_rng_state"])
 
         train_sampler.rng.set_state(ckpt["train_sampler_rng_state"])
@@ -606,8 +641,8 @@ def train(
                     loss, _, _ = loss_fn(x_sim, x_true, lim_inferior_scaled, lim_superior_scaled)
                     val_losses.append(loss.item())
 
-                    y_sim_mgdl = scale_inverse_Q1(x_sim[1:, :, [0]].cpu().numpy(), str(output_dir))
-                    y_true_mgdl = scale_inverse_Q1(x_true[1:, :, [0]].cpu().numpy(), str(output_dir))
+                    y_sim_mgdl = x_sim[1:, :, [0]].cpu().numpy() * scaler_states.scale_[0] + scaler_states.center_[0]
+                    y_true_mgdl = x_true[1:, :, [0]].cpu().numpy() * scaler_states.scale_[0] + scaler_states.center_[0]
                     batch_sq_err = (y_sim_mgdl - y_true_mgdl) ** 2
                     sq_err_sum += batch_sq_err.sum()
                     n_err_vals += batch_sq_err.size

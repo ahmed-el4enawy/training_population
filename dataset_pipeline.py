@@ -52,18 +52,14 @@ RAW_STATE_COLUMNS = [
     "state_Ug",
 ]
 
-DEFAULT_DATASET_DIR = Path(
-    os.environ.get(
-        "DATASET_DIR",
-        "F:/College/Graduation Project/CodeForGeneratingDataset/GeneratedDataset/OHSUSimPopulation",
-    )
+REPO_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = REPO_ROOT.parent
+
+_DEFAULT_DATASET_FALLBACK = (
+    PROJECT_ROOT / "CodeForGeneratingDataset" / "GeneratedDataset" / "OHSUSimPopulation"
 )
-DEFAULT_CACHE_DIR = Path(
-    os.environ.get(
-        "CACHE_DIR",
-        "F:/College/Graduation Project/training_population/cache",
-    )
-)
+DEFAULT_DATASET_DIR = Path(os.environ.get("DATASET_DIR", str(_DEFAULT_DATASET_FALLBACK)))
+DEFAULT_CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(REPO_ROOT / "cache")))
 
 # Known held-out validation and test subjects per paper Table 1
 HELD_OUT_SUBJECTS_TEST = {"042006", "042007", "042011", "042012", "042013"}

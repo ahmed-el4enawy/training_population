@@ -31,7 +31,7 @@ if str(T1DSIM_AI_SRC) not in sys.path:
 
 from t1dsim_ai.population_model import CGMOHSUSimStateSpaceModel_V2
 from t1dsim_ai.options import n_neurons_pop
-from t1dsim_ai.utils.preprocess import scale_inverse_Q1
+from packed_population_model import PackedPopulationModel
 from dataset_pipeline import (
     DEFAULT_DATASET_DIR,
     DEFAULT_CACHE_DIR,
@@ -193,17 +193,25 @@ def evaluate(
     x_test_3d = x_scaled.reshape(n_traj, TRAJECTORY_LENGTH, 10)
     u_test_3d = u_scaled.reshape(n_traj, TRAJECTORY_LENGTH, 2)
 
-    # Load model
+    # Load model (supports official state_dict as well as packed resumable checkpoints)
     print(f"Loading model state dict from {checkpoint_path.name}...")
-    model = CGMOHSUSimStateSpaceModel_V2(n_feat=n_neurons_pop)
+    official_model = CGMOHSUSimStateSpaceModel_V2(n_feat=n_neurons_pop)
     state_dict = torch.load(checkpoint_path, map_location=DEVICE, weights_only=False)
-    if "model_state_dict" in state_dict:
+    if isinstance(state_dict, dict) and "model_state_dict" in state_dict:
         state_dict = state_dict["model_state_dict"]
-    model.load_state_dict(state_dict)
+    if "weight1" in state_dict and "weight2" in state_dict:
+        model = PackedPopulationModel(official_model, n_neurons_pop)
+        model.load_state_dict(state_dict)
+    else:
+        model = official_model
+        model.load_state_dict(state_dict)
     model.to(DEVICE)
     model.eval()
 
-    simulator = ForwardEulerSimulatorPop(model, ts=5.0).to(DEVICE)
+    # Clamp CGM channel to physiological sensor bounds [40, 400] mg/dL matching T1DSim_AI ForwardEulerSimulator
+    cgm_min_scaled = float((40.0 - scaler_states.center_[0]) / scaler_states.scale_[0])
+    cgm_max_scaled = float((400.0 - scaler_states.center_[0]) / scaler_states.scale_[0])
+    simulator = ForwardEulerSimulatorPop(model, ts=5.0, cgm_min=cgm_min_scaled, cgm_max=cgm_max_scaled).to(DEVICE)
     sampler = FramedWindowSampler(
         x_test_3d, u_test_3d, SEQ_LEN, overlap=TEST_OVERLAP, batch_size=batch_size,
         device=DEVICE, seed=0

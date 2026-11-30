@@ -174,6 +174,30 @@ class TestTrainingPipeline(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_sampler_zero_cap_disables_limit(self):
+        sampler_unlimited = FramedWindowSampler(
+            self.x_data, self.u_data, seq_len=61, overlap=0.75,
+            batch_size=16, device=self.device, seed=42, max_sequences=0
+        )
+        sampler_none = FramedWindowSampler(
+            self.x_data, self.u_data, seq_len=61, overlap=0.75,
+            batch_size=16, device=self.device, seed=42, max_sequences=None
+        )
+        self.assertEqual(len(sampler_unlimited.pairs), len(sampler_none.pairs))
+        self.assertGreater(len(sampler_unlimited.pairs), 0)
+
+    def test_portable_default_paths_and_cgm_clamp(self):
+        from dataset_pipeline import DEFAULT_CACHE_DIR, DEFAULT_DATASET_DIR, REPO_ROOT as PIPELINE_ROOT
+        self.assertEqual(DEFAULT_CACHE_DIR, PIPELINE_ROOT / "cache")
+        self.assertEqual(DEFAULT_DATASET_DIR.name, "OHSUSimPopulation")
+
+        model = CGMOHSUSimStateSpaceModel_V2(n_feat=n_neurons_pop)
+        sim = ForwardEulerSimulatorPop(model, ts=5.0, cgm_min=-2.0, cgm_max=2.0).to(self.device)
+        clamped = sim.adjust_cgm(torch.tensor([[-5.0], [0.5], [4.0]]))
+        self.assertEqual(float(clamped[0, 0]), -2.0)
+        self.assertEqual(float(clamped[1, 0]), 0.5)
+        self.assertEqual(float(clamped[2, 0]), 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

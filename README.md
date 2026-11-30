@@ -91,7 +91,11 @@ python dataset_pipeline.py
 
 ### 4. Evaluate Held-Out SIM002 TEST Cohort
 ```bash
+# Evaluate official reference checkpoint:
 python evaluate_population_model.py --checkpoint models/PopulationModel/population_model_05022024_epoch_15.pt
+
+# Evaluate newly trained model (with its paired scalers):
+python evaluate_population_model.py --checkpoint models/PopulationModel_v2/population_model_trained.pt --scaler-dir models/PopulationModel_v2
 ```
 
 ### 5. Training Execution
@@ -99,9 +103,14 @@ python evaluate_population_model.py --checkpoint models/PopulationModel/populati
 # Local test or benchmark run:
 python train_population_model.py --benchmark-only
 
+# Full paper-scale training (use --run-validation for per-epoch val_RMSE; --train-sequence-limit 0 disables cap):
+python train_population_model.py --run-validation
+
 # Resuming training from an epoch boundary:
 python train_population_model.py --resume models/PopulationModel_v2/training_state_latest.pt
 ```
+
+> **Path Overrides (Linux / HPC):** `DATASET_DIR` and `CACHE_DIR` default to `../CodeForGeneratingDataset/GeneratedDataset/OHSUSimPopulation` and `./cache` relative to the repository root, and can be overridden via environment variables or `--dataset-dir` / `--cache-dir`.
 
 ---
 
