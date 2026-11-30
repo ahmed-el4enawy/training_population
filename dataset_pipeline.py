@@ -23,6 +23,7 @@ import json
 import time
 import hashlib
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
@@ -170,6 +171,22 @@ def parse_single_pkl_file(
     return x_out, u_out, x_out.shape[0]
 
 
+def _get_io_workers() -> int:
+    slurm_cpus = os.environ.get("SLURM_CPUS_PER_TASK")
+    if slurm_cpus:
+        try:
+            return max(1, min(8, int(slurm_cpus)))
+        except ValueError:
+            pass
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _count_sim005_active_in_file(file_path: Path) -> int:
+    df = pd.read_pickle(file_path)
+    cb = df["correction_bolus"].values.reshape(TOTAL_PROBLEMS_PER_FILE, TRAJECTORY_LENGTH)
+    return int((cb > 0.0).any(axis=1).sum())
+
+
 def count_dataset_trajectories(discovery: Dict[str, List[Path]], sample_sim005: bool = False) -> Dict[str, int]:
     """
     Count the exact number of trajectories across all splits.
@@ -180,15 +197,22 @@ def count_dataset_trajectories(discovery: Dict[str, List[Path]], sample_sim005: 
     sim002_train_count = len(discovery["sim002_train"]) * TOTAL_PROBLEMS_PER_FILE
     sim004_train_count = len(discovery["sim004_train"]) * TOTAL_PROBLEMS_PER_FILE
 
-    print(f"Counting active trajectories in {len(discovery['sim005_train'])} SIM005 files...")
+    sim005_files = discovery["sim005_train"]
+    n_workers = _get_io_workers()
+    print(f"Counting active trajectories in {len(sim005_files)} SIM005 files (workers={n_workers})...")
     sim005_active = 0
     t0 = time.time()
-    for idx, f in enumerate(discovery["sim005_train"]):
-        df = pd.read_pickle(f)
-        cb = df["correction_bolus"].values.reshape(TOTAL_PROBLEMS_PER_FILE, TRAJECTORY_LENGTH)
-        sim005_active += int((cb > 0.0).any(axis=1).sum())
-        if (idx + 1) % 200 == 0 or (idx + 1) == len(discovery["sim005_train"]):
-            print(f"  SIM005 scan: {idx + 1}/{len(discovery['sim005_train'])} files scanned [{time.time() - t0:.1f}s]")
+    if n_workers > 1 and len(sim005_files) > 4:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for idx, count in enumerate(pool.map(_count_sim005_active_in_file, sim005_files)):
+                sim005_active += count
+                if (idx + 1) % 200 == 0 or (idx + 1) == len(sim005_files):
+                    print(f"  SIM005 scan: {idx + 1}/{len(sim005_files)} files scanned [{time.time() - t0:.1f}s]")
+    else:
+        for idx, f in enumerate(sim005_files):
+            sim005_active += _count_sim005_active_in_file(f)
+            if (idx + 1) % 200 == 0 or (idx + 1) == len(sim005_files):
+                print(f"  SIM005 scan: {idx + 1}/{len(sim005_files)} files scanned [{time.time() - t0:.1f}s]")
 
     train_count = sim002_train_count + sim004_train_count + sim005_active
 
@@ -279,24 +303,47 @@ def build_memmap_cache(
 
         curr_traj = 0
         t_split = time.time()
-        for idx, (fpath, is_s5) in enumerate(file_tuples):
-            x_batch, u_batch, n_batch = parse_single_pkl_file(fpath, is_sim005=is_s5)
-            if n_batch == 0:
-                continue
+        n_workers = _get_io_workers()
+        chunk_size = 64
 
-            r_start = curr_traj * TRAJECTORY_LENGTH
-            r_end = (curr_traj + n_batch) * TRAJECTORY_LENGTH
+        def _parse_tuple(item):
+            fpath, is_s5 = item
+            return parse_single_pkl_file(fpath, is_sim005=is_s5)
 
-            x_mmap[r_start:r_end] = x_batch.reshape(-1, 10)
-            u_mmap[r_start:r_end] = u_batch.reshape(-1, 2)
-            curr_traj += n_batch
+        if n_workers > 1 and len(file_tuples) > 4:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                for start_i in range(0, len(file_tuples), chunk_size):
+                    sub_tuples = file_tuples[start_i : start_i + chunk_size]
+                    for offset, (x_batch, u_batch, n_batch) in enumerate(pool.map(_parse_tuple, sub_tuples)):
+                        idx = start_i + offset
+                        if n_batch > 0:
+                            r_start = curr_traj * TRAJECTORY_LENGTH
+                            r_end = (curr_traj + n_batch) * TRAJECTORY_LENGTH
+                            x_mmap[r_start:r_end] = x_batch.reshape(-1, 10)
+                            u_mmap[r_start:r_end] = u_batch.reshape(-1, 2)
+                            curr_traj += n_batch
+                        if (idx + 1) % 500 == 0 or (idx + 1) == len(file_tuples):
+                            pct = (idx + 1) / len(file_tuples) * 100
+                            print(
+                                f"  {split_name}: {idx + 1}/{len(file_tuples)} files ({pct:.1f}%) "
+                                f"| {curr_traj:,}/{n_trajectories:,} trajectories [{time.time() - t_split:.1f}s]"
+                            )
+        else:
+            for idx, (fpath, is_s5) in enumerate(file_tuples):
+                x_batch, u_batch, n_batch = parse_single_pkl_file(fpath, is_sim005=is_s5)
+                if n_batch > 0:
+                    r_start = curr_traj * TRAJECTORY_LENGTH
+                    r_end = (curr_traj + n_batch) * TRAJECTORY_LENGTH
+                    x_mmap[r_start:r_end] = x_batch.reshape(-1, 10)
+                    u_mmap[r_start:r_end] = u_batch.reshape(-1, 2)
+                    curr_traj += n_batch
 
-            if (idx + 1) % 500 == 0 or (idx + 1) == len(file_tuples):
-                pct = (idx + 1) / len(file_tuples) * 100
-                print(
-                    f"  {split_name}: {idx + 1}/{len(file_tuples)} files ({pct:.1f}%) "
-                    f"| {curr_traj:,}/{n_trajectories:,} trajectories [{time.time() - t_split:.1f}s]"
-                )
+                if (idx + 1) % 500 == 0 or (idx + 1) == len(file_tuples):
+                    pct = (idx + 1) / len(file_tuples) * 100
+                    print(
+                        f"  {split_name}: {idx + 1}/{len(file_tuples)} files ({pct:.1f}%) "
+                        f"| {curr_traj:,}/{n_trajectories:,} trajectories [{time.time() - t_split:.1f}s]"
+                    )
 
         if curr_traj != n_trajectories:
             raise RuntimeError(

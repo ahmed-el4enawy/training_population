@@ -1,21 +1,51 @@
 #!/bin/bash
 #SBATCH --job-name=t1d_bench
-#SBATCH --partition=gpu5
+#SBATCH --partition=main
+#SBATCH --nodelist=gpu1
 #SBATCH --gres=gpu:a100_1g.20gb:1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=00:30:00
 #SBATCH --output=bench_%j.out
 #SBATCH --error=bench_%j.err
-#SBATCH --chdir=/nfs/slurm/cugp012/training_population
 
 set -euo pipefail
 
-echo "Hostname: $(hostname)"
-echo "Date: $(date)"
-
+export DATASET_DIR="${DATASET_DIR:-/tmp/cugp012/GeneratedDataset_Job17983}"
+export CACHE_DIR="${CACHE_DIR:-/tmp/cugp012/cache}"
 export BENCHMARK_ONLY="1"
-/nfs/slurm/cugp012/envs/t1d/bin/python -c "import sys; print('Python version:', sys.version)"
-/nfs/slurm/cugp012/envs/t1d/bin/python -c "import torch; print('PyTorch version:', torch.__version__); print('CUDA runtime:', torch.version.cuda); print('CUDA availability:', torch.cuda.is_available()); print('GPU name:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
 
-/nfs/slurm/cugp012/envs/t1d/bin/python -u train_population_model.py "$@"
+echo "=========================================="
+echo "T1D Population Benchmark Job"
+echo "Job ID:      ${SLURM_JOB_ID:-local}"
+echo "Hostname:    $(hostname)"
+echo "Date:        $(date)"
+echo "Home Dir:    $(pwd)"
+echo "Dataset Dir: $DATASET_DIR"
+echo "Cache Dir:   $CACHE_DIR"
+echo "=========================================="
+
+if [ -n "${PYTHON_BIN:-}" ] && [ -x "${PYTHON_BIN}" ]; then
+    :
+elif [ -x "$HOME/t1d_env/bin/python" ]; then
+    PYTHON_BIN="$HOME/t1d_env/bin/python"
+elif [ -x "/nfs/slurm/cugp012/t1d_env/bin/python" ]; then
+    PYTHON_BIN="/nfs/slurm/cugp012/t1d_env/bin/python"
+elif [ -x "/nfs/slurm/cugp012/envs/t1d/bin/python" ]; then
+    PYTHON_BIN="/nfs/slurm/cugp012/envs/t1d/bin/python"
+elif command -v python &> /dev/null; then
+    PYTHON_BIN="python"
+else
+    PYTHON_BIN="python3"
+fi
+echo "Using Python: $PYTHON_BIN ($($PYTHON_BIN --version))"
+
+"$PYTHON_BIN" -c "import torch; print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| Available:', torch.cuda.is_available(), '| GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
+
+"$PYTHON_BIN" -u train_population_model.py \
+    --dataset-dir "$DATASET_DIR" \
+    --cache-dir "$CACHE_DIR" \
+    --output-dir models/PopulationModel_v2 \
+    --benchmark-only "$@"

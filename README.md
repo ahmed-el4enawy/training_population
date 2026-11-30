@@ -116,19 +116,25 @@ python train_population_model.py --resume models/PopulationModel_v2/training_sta
 
 ## HPC Slurm Execution
 
-Configured for GPU partitions (`gpu5` on MOHESR Slurm cluster):
+Configured for the `main` partition on compute node `gpu1` using `~/t1d_env`:
+- **Dataset input (`DATASET_DIR`):** `/tmp/cugp012/GeneratedDataset_Job17983` (node-local `/tmp` on `gpu1`)
+- **Cache target (`CACHE_DIR`):** `/tmp/cugp012/cache` (fast node-local `/tmp` on `gpu1`)
+- **Persistent outputs:** Checkpoints (`models/PopulationModel_v2/`), Slurm logs (`*.out`/`*.err`), and evaluation reports (`EVALUATION_RESULTS.json`, `EVALUATION_REPORT.md`) are saved in your Home project directory.
 
 ```bash
-# 1. Build and validate cache
+# 1. Build and validate cache on gpu1 /tmp (CPU-only, no GPU needed)
 sbatch hpc_prepare_cache.sh
 
-# 2. Run benchmark to measure throughput per batch
+# 2. (Optional) 50-batch throughput benchmark (~1-2 min)
 sbatch hpc_benchmark.sh
 
-# 3. Launch 15-epoch population training
+# 3. Launch 15-epoch population training (with per-epoch val_RMSE)
 sbatch hpc_train.sh
 
-# 4. Resume interrupted training
+# 4. Evaluate trained model on held-out SIM002 TEST
+sbatch hpc_evaluate.sh
+
+# 5. Resume interrupted training from an epoch boundary
 sbatch --export=ALL,RESUME_CHECKPOINT=/nfs/slurm/cugp012/training_population/models/PopulationModel_v2/training_state_latest.pt hpc_train.sh
 ```
 
@@ -138,13 +144,14 @@ sbatch --export=ALL,RESUME_CHECKPOINT=/nfs/slurm/cugp012/training_population/mod
 
 ```text
 training_population/
-├── dataset_pipeline.py          # Data ingestion, subject split isolation & streaming cache builder
+├── dataset_pipeline.py          # Data ingestion, subject split isolation & parallel cache builder
 ├── train_population_model.py    # Main population neural model training & benchmark CLI
 ├── packed_population_model.py   # CUDA-optimized equivalent model architecture
 ├── evaluate_population_model.py # SIM002 TEST clinical metric & TOST evaluation CLI
-├── hpc_train.sh                 # Production Slurm training script (gpu5 partition)
-├── hpc_benchmark.sh             # Slurm throughput benchmarking script
-├── hpc_prepare_cache.sh         # Slurm pre-caching script
+├── hpc_prepare_cache.sh         # Slurm pre-caching script (main / gpu1)
+├── hpc_benchmark.sh             # Slurm throughput benchmarking script (main / gpu1)
+├── hpc_train.sh                 # Slurm 15-epoch training script (main / gpu1)
+├── hpc_evaluate.sh              # Slurm SIM002 TEST evaluation script (main / gpu1)
 ├── models/
 │   └── PopulationModel/         # Trained weights & official RobustScaler artifacts
 ├── tests/                       # Complete unit and integration test suite (21 tests)

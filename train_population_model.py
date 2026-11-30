@@ -157,6 +157,7 @@ class FramedWindowSampler:
         self.batch_size = batch_size
         self.device = device
         self.N, self.T, self.n_states = x_est.shape
+        self._seq_offsets = np.arange(self.seq_len, dtype=np.int64)[None, :]
 
         self.hop = max(1, int(round((1 - overlap) * (seq_len - 1))))
         starts = np.arange(0, self.T - self.seq_len + 1, self.hop)
@@ -196,20 +197,21 @@ class FramedWindowSampler:
     def batch_from_pairs(self, pair_batch: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         scenario_idx = pair_batch[:, 0]
         start_idx = pair_batch[:, 1]
-        idx_range = start_idx[:, None] + np.arange(self.seq_len)[None, :]
+        idx_range = start_idx[:, None] + self._seq_offsets
 
-        x_batch = self.x_est[scenario_idx[:, None], idx_range]
-        u_batch = self.u_fit[scenario_idx[:, None], idx_range]
+        x_batch = np.ascontiguousarray(np.transpose(self.x_est[scenario_idx[:, None], idx_range], (1, 0, 2)))
+        u_batch = np.ascontiguousarray(np.transpose(self.u_fit[scenario_idx[:, None], idx_range], (1, 0, 2)))
 
-        x_batch = np.transpose(x_batch, (1, 0, 2))
-        u_batch = np.transpose(u_batch, (1, 0, 2))
-        x0 = x_batch[0]
+        x_t = torch.from_numpy(x_batch)
+        u_t = torch.from_numpy(u_batch)
+        if self.device.type == "cuda":
+            x_t = x_t.pin_memory().to(self.device, non_blocking=True)
+            u_t = u_t.pin_memory().to(self.device, non_blocking=True)
+        else:
+            x_t = x_t.to(self.device)
+            u_t = u_t.to(self.device)
 
-        return (
-            torch.tensor(x0, dtype=torch.float32, device=self.device),
-            torch.tensor(u_batch, dtype=torch.float32, device=self.device),
-            torch.tensor(x_batch, dtype=torch.float32, device=self.device),
-        )
+        return x_t[0], u_t, x_t
 
 
 # ==============================================================================
@@ -306,6 +308,7 @@ def train(
     run_validation: bool = False,
     use_reference_scalers: bool = False,
     force_cache_rebuild: bool = False,
+    preload_ram: bool = True,
 ):
     dataset_dir = Path(dataset_dir).resolve()
     cache_dir = Path(cache_dir).resolve()
@@ -442,11 +445,21 @@ def train(
         print("PREPARE_CACHE_ONLY completed successfully. Cache and scalers are ready.")
         return
 
-    # Load scaled memmaps
+    # Load scaled memmaps (and preload into contiguous RAM when size fits safely, avoiding random page faults)
     x_train_scaled = np.memmap(scaled_train_x_path, dtype=np.float32, mode="r", shape=(train_rows, 10))
     u_train_scaled = np.memmap(scaled_train_u_path, dtype=np.float32, mode="r", shape=(train_rows, 2))
     x_val_scaled = np.memmap(scaled_val_x_path, dtype=np.float32, mode="r", shape=(val_rows, 10))
     u_val_scaled = np.memmap(scaled_val_u_path, dtype=np.float32, mode="r", shape=(val_rows, 2))
+
+    total_scaled_bytes = (train_rows + val_rows) * 12 * 4
+    if preload_ram and total_scaled_bytes <= 12 * (1024 ** 3):
+        t_ram = time.time()
+        print(f"Preloading scaled arrays into RAM ({total_scaled_bytes / (1024 ** 3):.2f} GiB) for zero-I/O batching...")
+        x_train_scaled = np.array(x_train_scaled, dtype=np.float32, copy=True)
+        u_train_scaled = np.array(u_train_scaled, dtype=np.float32, copy=True)
+        x_val_scaled = np.array(x_val_scaled, dtype=np.float32, copy=True)
+        u_val_scaled = np.array(u_val_scaled, dtype=np.float32, copy=True)
+        print(f"  -> Preloaded into RAM in {time.time() - t_ram:.1f}s")
 
     n_train_traj = train_rows // TRAJECTORY_LENGTH
     n_val_traj = val_rows // TRAJECTORY_LENGTH
@@ -721,6 +734,7 @@ def main():
     parser.add_argument("--run-validation", action="store_true", help="Run validation after each epoch")
     parser.add_argument("--use-reference-scalers", action="store_true", help="Use official reference scalers")
     parser.add_argument("--force-rebuild", action="store_true", help="Force rebuild cache")
+    parser.add_argument("--no-preload-ram", action="store_true", help="Keep scaled arrays disk-backed via memmap instead of preloading to RAM")
     args = parser.parse_args()
 
     train(
@@ -738,6 +752,7 @@ def main():
         run_validation=args.run_validation or (os.environ.get("RUN_VALIDATION_DURING_FINAL_TRAINING", "0") == "1"),
         use_reference_scalers=args.use_reference_scalers or (os.environ.get("USE_REFERENCE_SCALERS", "0") == "1"),
         force_cache_rebuild=args.force_rebuild,
+        preload_ram=not args.no_preload_ram,
     )
 
 
