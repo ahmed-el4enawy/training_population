@@ -302,6 +302,132 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertTrue(kw["run_validation"])
         self.assertFalse(kw["use_reference_scalers"])
 
+    def test_hypo55_exploratory_penalty_and_cli_propagation(self):
+        from unittest.mock import patch
+        import train_population_model as tpm
+
+        loss_55 = PopulationLoss(
+            STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, hypo_penalty=5.5
+        )
+        self.assertEqual(loss_55.hypo_penalty, 5.5)
+
+        x_hypo_true = torch.full((61, 4, 10), -1.5)
+        x_hypo_up = torch.full((61, 4, 10), -0.5)
+        x_hypo_down = torch.full((61, 4, 10), -2.5)
+        _, l_fit_up, _ = loss_55(
+            x_hypo_up, x_hypo_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0
+        )
+        _, l_fit_down, _ = loss_55(
+            x_hypo_down, x_hypo_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0
+        )
+        self.assertAlmostEqual(float(l_fit_up.item()), 5.5, places=5)
+        self.assertAlmostEqual(float(l_fit_down.item()), 1.0, places=5)
+
+        p_hyper_down = loss_55.fit_penalty(
+            torch.tensor([[[1.5]]]),
+            torch.tensor([[[3.0]]]),
+            lim_inferior=-1.0,
+            lim_superior=1.0,
+            hypo_penalty=loss_55.hypo_penalty,
+        )
+        p_hyper_up = loss_55.fit_penalty(
+            torch.tensor([[[3.5]]]),
+            torch.tensor([[[3.0]]]),
+            lim_inferior=-1.0,
+            lim_superior=1.0,
+            hypo_penalty=loss_55.hypo_penalty,
+        )
+        p_eugly = loss_55.fit_penalty(
+            torch.tensor([[[0.5]]]),
+            torch.tensor([[[0.0]]]),
+            lim_inferior=-1.0,
+            lim_superior=1.0,
+            hypo_penalty=loss_55.hypo_penalty,
+        )
+        self.assertEqual(float(p_hyper_down.item()), 6.0)
+        self.assertEqual(float(p_hyper_up.item()), 1.0)
+        self.assertEqual(float(p_eugly.item()), 1.0)
+
+        argv = [
+            "train_population_model.py",
+            "--output-dir",
+            "models/PopulationModel_hypo55_exploratory",
+            "--hypo-penalty",
+            "5.5",
+            "--run-validation",
+        ]
+        # Ambient HYPO_PENALTY must be overridden by explicit --hypo-penalty 5.5
+        env_clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "SOFT_PENALTY_REDUCTION",
+                "RESUME_CHECKPOINT",
+                "USE_REFERENCE_SCALERS",
+                "BENCHMARK_ONLY",
+                "PREPARE_CACHE_ONLY",
+                "RUN_VALIDATION_DURING_FINAL_TRAINING",
+            )
+        }
+        env_clean["HYPO_PENALTY"] = "9.9"
+        with patch.dict(os.environ, env_clean, clear=True), patch.object(
+            sys, "argv", argv
+        ), patch.object(tpm, "train") as mock_train:
+            tpm.main()
+
+        mock_train.assert_called_once()
+        kw = mock_train.call_args.kwargs
+        self.assertEqual(kw["hypo_penalty"], 5.5)
+        self.assertEqual(kw["output_dir"].as_posix(), "models/PopulationModel_hypo55_exploratory")
+        self.assertEqual(kw["soft_penalty_reduction"], "sum")
+        self.assertEqual(kw["max_epochs"], tpm.MAX_EPOCHS)
+        self.assertEqual(kw["batch_size"], tpm.BATCH_SIZE)
+        self.assertEqual(kw["lr"], tpm.LR)
+        self.assertEqual(kw["train_sequence_limit"], tpm.TRAIN_SEQUENCE_LIMIT)
+        self.assertIsNone(kw["resume_checkpoint"])
+        self.assertFalse(kw["benchmark_only"])
+        self.assertFalse(kw["prepare_cache_only"])
+        self.assertTrue(kw["use_packed_model"])
+        self.assertTrue(kw["run_validation"])
+        self.assertFalse(kw["use_reference_scalers"])
+        self.assertFalse(kw["force_cache_rebuild"])
+        self.assertTrue(kw["preload_ram"])
+
+    def test_hpc_hypo55_script_isolation_and_line_endings(self):
+        script_path = REPO_ROOT / "hpc_train_hypo55.sh"
+        raw = script_path.read_bytes()
+        self.assertNotIn(b"\r", raw, "hpc_train_hypo55.sh must use LF line endings for Linux Slurm")
+        text = raw.decode("utf-8")
+
+        for required in (
+            "#SBATCH --job-name=t1d_hypo55",
+            "#SBATCH --partition=main",
+            "#SBATCH --nodelist=gpu1",
+            "#SBATCH --gres=gpu:a100_1g.20gb:1",
+            "#SBATCH --cpus-per-task=8",
+            "#SBATCH --mem=32G",
+            "#SBATCH --time=3-00:00:00",
+            "#SBATCH --output=train_hypo55_%j.out",
+            "#SBATCH --error=train_hypo55_%j.err",
+            'export OUTPUT_DIR="models/PopulationModel_hypo55_exploratory"',
+            'export HYPO_PENALTY="5.5"',
+            'if [ -e "$OUTPUT_DIR" ]; then',
+            "--output-dir \"$OUTPUT_DIR\"",
+            "--hypo-penalty \"$HYPO_PENALTY\"",
+            "--run-validation",
+        ):
+            self.assertIn(required, text)
+        for env_var in (
+            "RESUME_CHECKPOINT",
+            "USE_REFERENCE_SCALERS",
+            "RUN_VALIDATION_DURING_FINAL_TRAINING",
+            "SOFT_PENALTY_REDUCTION",
+            "BENCHMARK_ONLY",
+            "PREPARE_CACHE_ONLY",
+        ):
+            self.assertIn(env_var, text)
+
 
 if __name__ == "__main__":
     unittest.main()
