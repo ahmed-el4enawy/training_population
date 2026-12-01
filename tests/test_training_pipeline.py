@@ -26,6 +26,7 @@ from train_population_model import (
     FramedWindowSampler,
     ForwardEulerSimulatorPop,
     PopulationLoss,
+    compute_clinical_rollout_metrics,
     STATE_WEIGHTS,
     C1_INDEX,
     SEQ_LEN,
@@ -197,6 +198,39 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertEqual(float(clamped[0, 0]), -2.0)
         self.assertEqual(float(clamped[1, 0]), 0.5)
         self.assertEqual(float(clamped[2, 0]), 2.0)
+
+    def test_soft_penalty_reduction_sum_vs_mean_and_components(self):
+        # Verify reduction mismatch magnitude: sum scales by (T-1) * B relative to mean
+        with self.assertRaises(ValueError):
+            PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, soft_penalty_reduction="bad")
+
+        x_true = torch.zeros(61, 8, 10)
+        x_sim = torch.zeros(61, 8, 10)
+        x_sim[1:, :, 8] = -0.1  # slight violation below floor=0 on state C2 across all 60*8=480 steps
+
+        loss_sum_fn = PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, soft_penalty_reduction="sum")
+        loss_mean_fn = PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, soft_penalty_reduction="mean")
+
+        loss_sum_fn(x_sim, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        loss_mean_fn(x_sim, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+
+        soft_sum = float(loss_sum_fn.last_components["l_consistency_soft"].item())
+        soft_mean = float(loss_mean_fn.last_components["l_consistency_soft"].item())
+        self.assertGreater(soft_mean, 0.0)
+        self.assertAlmostEqual(soft_sum / soft_mean, 60.0 * 8.0, places=3)
+
+    def test_validation_clinical_rollout_metrics(self):
+        # Window 0: ODE enters hypoglycemia (55 mg/dL), NN misses it (85 mg/dL);
+        # Window 1: euglycemic (110 mg/dL) in both.
+        y_true = np.vstack([np.full((1, 60), 55.0), np.full((1, 60), 110.0)])
+        y_sim = np.vstack([np.full((1, 60), 85.0), np.full((1, 60), 110.0)])
+        m = compute_clinical_rollout_metrics(y_sim, y_true)
+        self.assertAlmostEqual(m["val_tbr_ode"], 50.0)
+        self.assertAlmostEqual(m["val_tbr_nn"], 0.0)
+        self.assertAlmostEqual(m["val_tbr_diff_pp"], -50.0)
+        self.assertAlmostEqual(m["val_hypo_cond_bias_mgdl"], 30.0)
+        self.assertAlmostEqual(m["val_hypo_ep_sensitivity"], 0.0)
+        self.assertAlmostEqual(m["val_hypo_ep_specificity"], 1.0)
 
 
 if __name__ == "__main__":

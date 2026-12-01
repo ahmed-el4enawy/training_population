@@ -246,12 +246,26 @@ class ForwardEulerSimulatorPop(nn.Module):
 # Population Loss (Equations 5-9)
 # ==============================================================================
 class PopulationLoss:
-    def __init__(self, state_weights, state_min, c1_index: int, alpha: float = 0.7, beta: float = 0.08):
+    def __init__(
+        self,
+        state_weights,
+        state_min,
+        c1_index: int,
+        alpha: float = 0.7,
+        beta: float = 0.08,
+        soft_penalty_reduction: str = "sum",
+    ):
+        if soft_penalty_reduction not in ("sum", "mean"):
+            raise ValueError(
+                f"soft_penalty_reduction must be 'sum' or 'mean', got {soft_penalty_reduction!r}"
+            )
         self.w = torch.tensor(state_weights, dtype=torch.float32)
         self.state_min = torch.tensor(state_min, dtype=torch.float32)
         self.c1_index = c1_index
         self.alpha = alpha
         self.beta = beta
+        self.soft_penalty_reduction = soft_penalty_reduction
+        self.last_components: Dict[str, torch.Tensor] = {}
 
     def to(self, device: torch.device):
         self.w = self.w.to(device)
@@ -281,13 +295,76 @@ class PopulationLoss:
 
         floor = self.state_min
         soft_constraint = torch.clamp(-(x_sim[1:] - floor), min=0.0)
-        soft_penalty_per_state = torch.sum(soft_constraint, dim=(0, 1))
+        if self.soft_penalty_reduction == "mean":
+            soft_penalty_per_state = torch.mean(soft_constraint, dim=(0, 1))
+        else:
+            soft_penalty_per_state = torch.sum(soft_constraint, dim=(0, 1))
 
-        per_state_loss = mse_per_state + self.beta * soft_penalty_per_state
-        L_consistency = torch.sum(self.w * per_state_loss)
+        l_consistency_mse = torch.sum(self.w * mse_per_state)
+        l_consistency_soft = torch.sum(self.w * (self.beta * soft_penalty_per_state))
+        L_consistency = l_consistency_mse + l_consistency_soft
 
         L_total = L_fit + self.alpha * L_consistency
+        self.last_components = {
+            "l_fit": L_fit.detach(),
+            "l_consistency_mse": l_consistency_mse.detach(),
+            "l_consistency_soft": l_consistency_soft.detach(),
+        }
         return L_total, L_fit, L_consistency
+
+
+def compute_clinical_rollout_metrics(y_sim_mgdl: np.ndarray, y_true_mgdl: np.ndarray) -> Dict[str, float]:
+    """
+    Compute glycemic range and hypoglycemia diagnostic metrics on validation rollouts.
+
+    Expects arrays shaped (n_windows, n_steps) in mg/dL over forecasted timesteps.
+    """
+    y_sim = np.asarray(y_sim_mgdl, dtype=np.float64)
+    y_true = np.asarray(y_true_mgdl, dtype=np.float64)
+    if y_sim.ndim != 2 or y_sim.shape != y_true.shape:
+        raise ValueError(f"Expected matching 2D arrays, got {y_sim.shape} and {y_true.shape}")
+
+    ode_tbr = float(100.0 * np.mean(y_true < 70.0))
+    nn_tbr = float(100.0 * np.mean(y_sim < 70.0))
+    nn_tir = float(100.0 * np.mean((y_sim >= 70.0) & (y_sim <= 180.0)))
+    nn_tar = float(100.0 * np.mean(y_sim > 180.0))
+    ode_tir = float(100.0 * np.mean((y_true >= 70.0) & (y_true <= 180.0)))
+    ode_tar = float(100.0 * np.mean(y_true > 180.0))
+
+    bgc_sim = np.clip(y_sim, 1.0, None)
+    f_sim = 1.509 * (np.log(bgc_sim) ** 1.084 - 5.381)
+    r_sim = 10.0 * (f_sim ** 2)
+    nn_lbgi = float(np.mean(r_sim * (f_sim < 0)))
+    nn_hbgi = float(np.mean(r_sim * (f_sim >= 0)))
+
+    ode_hypo_steps = y_true < 70.0
+    nn_hypo_steps = y_sim < 70.0
+    ode_ep = ode_hypo_steps.any(axis=1)
+    nn_ep = nn_hypo_steps.any(axis=1)
+
+    tp = int(np.sum(ode_ep & nn_ep))
+    fn = int(np.sum(ode_ep & ~nn_ep))
+    fp = int(np.sum(~ode_ep & nn_ep))
+    tn = int(np.sum(~ode_ep & ~nn_ep))
+
+    cond_diff = (y_sim - y_true)[ode_hypo_steps]
+    return {
+        "val_tir_ode": ode_tir,
+        "val_tar_ode": ode_tar,
+        "val_tbr_ode": ode_tbr,
+        "val_tir_nn": nn_tir,
+        "val_tar_nn": nn_tar,
+        "val_tbr_nn": nn_tbr,
+        "val_tbr_diff_pp": nn_tbr - ode_tbr,
+        "val_lbgi_nn": nn_lbgi,
+        "val_hbgi_nn": nn_hbgi,
+        "val_mg_nn": float(np.mean(y_sim)),
+        "val_mg_ode": float(np.mean(y_true)),
+        "val_hypo_cond_bias_mgdl": float(np.mean(cond_diff)) if cond_diff.size > 0 else float("nan"),
+        "val_hypo_timestep_recall": float(np.sum(ode_hypo_steps & nn_hypo_steps) / np.sum(ode_hypo_steps)) if np.any(ode_hypo_steps) else float("nan"),
+        "val_hypo_ep_sensitivity": float(tp / (tp + fn)) if (tp + fn) > 0 else float("nan"),
+        "val_hypo_ep_specificity": float(tn / (tn + fp)) if (tn + fp) > 0 else float("nan"),
+    }
 
 
 # ==============================================================================
@@ -309,6 +386,7 @@ def train(
     use_reference_scalers: bool = False,
     force_cache_rebuild: bool = False,
     preload_ram: bool = True,
+    soft_penalty_reduction: str = "sum",
 ):
     dataset_dir = Path(dataset_dir).resolve()
     cache_dir = Path(cache_dir).resolve()
@@ -492,7 +570,14 @@ def train(
 
     model.to(DEVICE)
     simulator = ForwardEulerSimulatorPop(model, ts=5.0, cgm_min=cgm_min_scaled, cgm_max=cgm_max_scaled).to(DEVICE)
-    loss_fn = PopulationLoss(STATE_WEIGHTS, state_min, C1_INDEX, alpha=ALPHA, beta=BETA).to(DEVICE)
+    loss_fn = PopulationLoss(
+        STATE_WEIGHTS,
+        state_min,
+        C1_INDEX,
+        alpha=ALPHA,
+        beta=BETA,
+        soft_penalty_reduction=soft_penalty_reduction,
+    ).to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=WEIGHT_DECAY)
     scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=LR_DECAY_PER_EPOCH)
 
@@ -601,10 +686,24 @@ def train(
         if run_validation else []
     )
 
+    history_path = output_dir / "training_history.json"
+    training_history: List[Dict[str, float]] = []
+    if resume_checkpoint and history_path.exists():
+        try:
+            with open(history_path, "r", encoding="utf-8") as fh:
+                loaded_hist = json.load(fh)
+            if isinstance(loaded_hist, list):
+                training_history = [row for row in loaded_hist if row.get("epoch", 0) < start_epoch]
+        except Exception:
+            training_history = []
+
     print("\nStarting model training loop...")
     for epoch in range(start_epoch, max_epochs + 1):
         model.train()
         epoch_loss_sum = torch.zeros((), dtype=torch.float32, device=DEVICE)
+        epoch_fit_sum = torch.zeros((), dtype=torch.float32, device=DEVICE)
+        epoch_mse_sum = torch.zeros((), dtype=torch.float32, device=DEVICE)
+        epoch_soft_sum = torch.zeros((), dtype=torch.float32, device=DEVICE)
         t_epoch = time.time()
         print_every = max(1, min(100, iters_per_epoch // 10))
 
@@ -626,6 +725,9 @@ def train(
 
             optimizer.step()
             epoch_loss_sum.add_(loss.detach())
+            epoch_fit_sum.add_(loss_fn.last_components["l_fit"])
+            epoch_mse_sum.add_(loss_fn.last_components["l_consistency_mse"])
+            epoch_soft_sum.add_(loss_fn.last_components["l_consistency_soft"])
 
             if (it + 1) % print_every == 0 or (it + 1) == iters_per_epoch:
                 running_mean = float((epoch_loss_sum / (it + 1)).item())
@@ -637,12 +739,31 @@ def train(
                 )
 
         scheduler.step()
-        mean_train_loss = float(epoch_loss_sum.item() / max(1, iters_per_epoch))
+        denom = max(1, iters_per_epoch)
+        mean_train_loss = float(epoch_loss_sum.item() / denom)
+        mean_train_fit = float(epoch_fit_sum.item() / denom)
+        mean_train_mse = float(epoch_mse_sum.item() / denom)
+        mean_train_soft = float(epoch_soft_sum.item() / denom)
+
+        epoch_record: Dict[str, float] = {
+            "epoch": int(epoch),
+            "lr": float(optimizer.param_groups[0]["lr"]),
+            "train_loss": mean_train_loss,
+            "train_l_fit": mean_train_fit,
+            "train_l_consistency_mse": mean_train_mse,
+            "train_l_consistency_soft": mean_train_soft,
+            "soft_penalty_reduction": soft_penalty_reduction,
+        }
 
         if run_validation:
             model.eval()
             with torch.no_grad():
                 val_losses = []
+                val_fit_losses = []
+                val_mse_losses = []
+                val_soft_losses = []
+                val_sim_list = []
+                val_true_list = []
                 sq_err_sum = 0.0
                 n_err_vals = 0
                 for v_it, pair_batch in enumerate(val_fixed_batches):
@@ -653,19 +774,52 @@ def train(
 
                     loss, _, _ = loss_fn(x_sim, x_true, lim_inferior_scaled, lim_superior_scaled)
                     val_losses.append(loss.item())
+                    val_fit_losses.append(float(loss_fn.last_components["l_fit"].item()))
+                    val_mse_losses.append(float(loss_fn.last_components["l_consistency_mse"].item()))
+                    val_soft_losses.append(float(loss_fn.last_components["l_consistency_soft"].item()))
 
-                    y_sim_mgdl = x_sim[1:, :, [0]].cpu().numpy() * scaler_states.scale_[0] + scaler_states.center_[0]
-                    y_true_mgdl = x_true[1:, :, [0]].cpu().numpy() * scaler_states.scale_[0] + scaler_states.center_[0]
+                    y_sim_mgdl = x_sim[1:, :, 0].cpu().numpy().T * scaler_states.scale_[0] + scaler_states.center_[0]
+                    y_true_mgdl = x_true[1:, :, 0].cpu().numpy().T * scaler_states.scale_[0] + scaler_states.center_[0]
+                    val_sim_list.append(y_sim_mgdl)
+                    val_true_list.append(y_true_mgdl)
+
                     batch_sq_err = (y_sim_mgdl - y_true_mgdl) ** 2
                     sq_err_sum += batch_sq_err.sum()
                     n_err_vals += batch_sq_err.size
 
-            mean_val_loss = np.mean(val_losses) if val_losses else float("nan")
-            rmse_mgdl = np.sqrt(sq_err_sum / n_err_vals) if n_err_vals > 0 else float("nan")
+            mean_val_loss = float(np.mean(val_losses)) if val_losses else float("nan")
+            mean_val_fit = float(np.mean(val_fit_losses)) if val_fit_losses else float("nan")
+            mean_val_mse = float(np.mean(val_mse_losses)) if val_mse_losses else float("nan")
+            mean_val_soft = float(np.mean(val_soft_losses)) if val_soft_losses else float("nan")
+            rmse_mgdl = float(np.sqrt(sq_err_sum / n_err_vals)) if n_err_vals > 0 else float("nan")
+
+            val_clinical: Dict[str, float] = {}
+            if val_sim_list:
+                val_clinical = compute_clinical_rollout_metrics(
+                    np.concatenate(val_sim_list, axis=0),
+                    np.concatenate(val_true_list, axis=0),
+                )
+
+            epoch_record.update({
+                "val_loss": mean_val_loss,
+                "val_l_fit": mean_val_fit,
+                "val_l_consistency_mse": mean_val_mse,
+                "val_l_consistency_soft": mean_val_soft,
+                "val_rmse_mgdl": rmse_mgdl,
+                **val_clinical,
+            })
+
+            tbr_info = (
+                f" | val_TBR NN={val_clinical['val_tbr_nn']:.3f}% vs ODE={val_clinical['val_tbr_ode']:.3f}% "
+                f"(cond_bias={val_clinical['val_hypo_cond_bias_mgdl']:+.2f} mg/dL, "
+                f"sens={val_clinical['val_hypo_ep_sensitivity']:.3f})"
+                if val_clinical else ""
+            )
             print(
-                f"Epoch {epoch:4d} | train_loss {mean_train_loss:.6f} | "
-                f"val_loss {mean_val_loss:.6f} | val_RMSE {rmse_mgdl:.2f} mg/dL | "
-                f"lr {optimizer.param_groups[0]['lr']:.2e} | time {time.time()-t_epoch:.1f}s"
+                f"Epoch {epoch:4d} | train_loss {mean_train_loss:.6f} "
+                f"(fit {mean_train_fit:.4f}, mse {mean_train_mse:.4f}, soft {mean_train_soft:.4f}) | "
+                f"val_loss {mean_val_loss:.6f} | val_RMSE {rmse_mgdl:.2f} mg/dL"
+                f"{tbr_info} | lr {optimizer.param_groups[0]['lr']:.2e} | time {time.time()-t_epoch:.1f}s"
             )
 
             if mean_val_loss < best_val_loss:
@@ -675,9 +829,17 @@ def train(
                 epochs_without_improvement += 1
         else:
             print(
-                f"Epoch {epoch:4d} | train_loss {mean_train_loss:.6f} | "
+                f"Epoch {epoch:4d} | train_loss {mean_train_loss:.6f} "
+                f"(fit {mean_train_fit:.4f}, mse {mean_train_mse:.4f}, soft {mean_train_soft:.4f}) | "
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | time {time.time()-t_epoch:.1f}s"
             )
+
+        epoch_record["elapsed_seconds"] = float(time.time() - t_epoch)
+        training_history.append(epoch_record)
+        tmp_hist = history_path.with_suffix(".json.tmp")
+        with open(tmp_hist, "w", encoding="utf-8") as fh:
+            json.dump(training_history, fh, indent=2)
+        os.replace(tmp_hist, history_path)
 
         # Save checkpoint
         ckpt = {
@@ -735,6 +897,13 @@ def main():
     parser.add_argument("--use-reference-scalers", action="store_true", help="Use official reference scalers")
     parser.add_argument("--force-rebuild", action="store_true", help="Force rebuild cache")
     parser.add_argument("--no-preload-ram", action="store_true", help="Keep scaled arrays disk-backed via memmap instead of preloading to RAM")
+    parser.add_argument(
+        "--soft-penalty-reduction",
+        type=str,
+        choices=["sum", "mean"],
+        default=os.environ.get("SOFT_PENALTY_REDUCTION", "sum"),
+        help="Reduction for Eq. 9 soft floor barrier ('sum' preserves baseline; 'mean' matches MSE normalization)",
+    )
     args = parser.parse_args()
 
     train(
@@ -753,6 +922,7 @@ def main():
         use_reference_scalers=args.use_reference_scalers or (os.environ.get("USE_REFERENCE_SCALERS", "0") == "1"),
         force_cache_rebuild=args.force_rebuild,
         preload_ram=not args.no_preload_ram,
+        soft_penalty_reduction=args.soft_penalty_reduction,
     )
 
 
