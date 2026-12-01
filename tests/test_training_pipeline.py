@@ -263,6 +263,45 @@ class TestTrainingPipeline(unittest.TestCase):
         )
         self.assertEqual(float(p_hyper.item()), 6.0)
 
+        # Verify target final value hypo_penalty = 5.0
+        loss_50 = PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, hypo_penalty=5.0)
+        _, l_fit_50_up, _ = loss_50(x_sim_up, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        _, l_fit_50_dn, _ = loss_50(x_sim_down, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        self.assertAlmostEqual(float(l_fit_50_up.item()), 5.0, places=5)
+        self.assertAlmostEqual(float(l_fit_50_dn.item()), 1.0, places=5)
+
+    def test_cli_propagation_final_hypo5_preserves_baseline_settings(self):
+        from unittest.mock import patch
+        import train_population_model as tpm
+
+        argv = [
+            "train_population_model.py",
+            "--output-dir", "models/PopulationModel_final_hypo5",
+            "--hypo-penalty", "5.0",
+            "--run-validation",
+        ]
+        env_clean = {
+            k: v for k, v in os.environ.items()
+            if k not in ("HYPO_PENALTY", "SOFT_PENALTY_REDUCTION", "RESUME_CHECKPOINT", "USE_REFERENCE_SCALERS")
+        }
+        with patch.dict(os.environ, env_clean, clear=True), \
+             patch.object(sys, "argv", argv), \
+             patch.object(tpm, "train") as mock_train:
+            tpm.main()
+
+        mock_train.assert_called_once()
+        kw = mock_train.call_args.kwargs
+        self.assertEqual(kw["hypo_penalty"], 5.0)
+        self.assertEqual(kw["output_dir"].name, "PopulationModel_final_hypo5")
+        self.assertEqual(kw["soft_penalty_reduction"], "sum")
+        self.assertEqual(kw["max_epochs"], tpm.MAX_EPOCHS)
+        self.assertEqual(kw["batch_size"], tpm.BATCH_SIZE)
+        self.assertEqual(kw["lr"], tpm.LR)
+        self.assertEqual(kw["train_sequence_limit"], tpm.TRAIN_SEQUENCE_LIMIT)
+        self.assertTrue(kw["use_packed_model"])
+        self.assertTrue(kw["run_validation"])
+        self.assertFalse(kw["use_reference_scalers"])
+
 
 if __name__ == "__main__":
     unittest.main()
