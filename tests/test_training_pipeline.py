@@ -232,6 +232,37 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertAlmostEqual(m["val_hypo_ep_sensitivity"], 0.0)
         self.assertAlmostEqual(m["val_hypo_ep_specificity"], 1.0)
 
+    def test_hypo_penalty_default_and_custom(self):
+        with self.assertRaises(ValueError):
+            PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, hypo_penalty=0.0)
+
+        # Default hypo_penalty = 2.0, custom = 8.5; hyper remains 6.0; other directions remain 1.0
+        loss_default = PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX)
+        loss_85 = PopulationLoss(STATE_WEIGHTS, np.zeros(10, dtype=np.float32), C1_INDEX, hypo_penalty=8.5)
+        self.assertEqual(loss_default.hypo_penalty, 2.0)
+        self.assertEqual(loss_85.hypo_penalty, 8.5)
+
+        x_true = torch.full((61, 4, 10), -1.5)  # below lim_inferior=-1.0
+        x_sim_up = torch.full((61, 4, 10), -0.5)  # upward error (+1.0) during hypo
+        x_sim_down = torch.full((61, 4, 10), -2.5)  # downward error (-1.0) during hypo -> penalty 1.0
+
+        _, l_fit_def_up, _ = loss_default(x_sim_up, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        _, l_fit_85_up, _ = loss_85(x_sim_up, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        _, l_fit_def_dn, _ = loss_default(x_sim_down, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+        _, l_fit_85_dn, _ = loss_85(x_sim_down, x_true, lim_inferior_scaled=-1.0, lim_superior_scaled=1.0)
+
+        self.assertAlmostEqual(float(l_fit_def_up.item()), 2.0, places=5)
+        self.assertAlmostEqual(float(l_fit_85_up.item()), 8.5, places=5)
+        self.assertAlmostEqual(float(l_fit_def_dn.item()), 1.0, places=5)
+        self.assertAlmostEqual(float(l_fit_85_dn.item()), 1.0, places=5)
+
+        # Hyperglycemia downward error remains 6.0 regardless of hypo_penalty
+        p_hyper = loss_85.fit_penalty(
+            torch.tensor([[[1.5]]]), torch.tensor([[[3.0]]]),
+            lim_inferior=-1.0, lim_superior=1.0, hypo_penalty=loss_85.hypo_penalty
+        )
+        self.assertEqual(float(p_hyper.item()), 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

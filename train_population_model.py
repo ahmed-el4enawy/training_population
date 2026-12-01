@@ -254,17 +254,21 @@ class PopulationLoss:
         alpha: float = 0.7,
         beta: float = 0.08,
         soft_penalty_reduction: str = "sum",
+        hypo_penalty: float = 2.0,
     ):
         if soft_penalty_reduction not in ("sum", "mean"):
             raise ValueError(
                 f"soft_penalty_reduction must be 'sum' or 'mean', got {soft_penalty_reduction!r}"
             )
+        if hypo_penalty <= 0.0:
+            raise ValueError(f"hypo_penalty must be positive, got {hypo_penalty!r}")
         self.w = torch.tensor(state_weights, dtype=torch.float32)
         self.state_min = torch.tensor(state_min, dtype=torch.float32)
         self.c1_index = c1_index
         self.alpha = alpha
         self.beta = beta
         self.soft_penalty_reduction = soft_penalty_reduction
+        self.hypo_penalty = float(hypo_penalty)
         self.last_components: Dict[str, torch.Tensor] = {}
 
     def to(self, device: torch.device):
@@ -273,16 +277,24 @@ class PopulationLoss:
         return self
 
     @staticmethod
-    def fit_penalty(y_sim: torch.Tensor, y_true: torch.Tensor, lim_inferior: float, lim_superior: float) -> torch.Tensor:
+    def fit_penalty(
+        y_sim: torch.Tensor,
+        y_true: torch.Tensor,
+        lim_inferior: float,
+        lim_superior: float,
+        hypo_penalty: float = 2.0,
+    ) -> torch.Tensor:
         penalty = torch.ones_like(y_true)
-        penalty[torch.logical_and(y_true <= lim_inferior, y_sim > y_true)] = 2.0
+        penalty[torch.logical_and(y_true <= lim_inferior, y_sim > y_true)] = float(hypo_penalty)
         penalty[torch.logical_and(y_true >= lim_superior, y_sim < y_true)] = 6.0
         return penalty
 
     def __call__(self, x_sim: torch.Tensor, x_true: torch.Tensor, lim_inferior_scaled: float, lim_superior_scaled: float):
         y_sim = x_sim[1:, :, [0]]
         y_true = x_true[1:, :, [0]]
-        penalty = self.fit_penalty(y_sim, y_true, lim_inferior_scaled, lim_superior_scaled)
+        penalty = self.fit_penalty(
+            y_sim, y_true, lim_inferior_scaled, lim_superior_scaled, hypo_penalty=self.hypo_penalty
+        )
         L_fit = torch.mean((y_sim - y_true) ** 2 * penalty)
 
         err = x_sim[1:] - x_true[1:]
@@ -387,6 +399,7 @@ def train(
     force_cache_rebuild: bool = False,
     preload_ram: bool = True,
     soft_penalty_reduction: str = "sum",
+    hypo_penalty: float = 2.0,
 ):
     dataset_dir = Path(dataset_dir).resolve()
     cache_dir = Path(cache_dir).resolve()
@@ -577,6 +590,7 @@ def train(
         alpha=ALPHA,
         beta=BETA,
         soft_penalty_reduction=soft_penalty_reduction,
+        hypo_penalty=hypo_penalty,
     ).to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=WEIGHT_DECAY)
     scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=LR_DECAY_PER_EPOCH)
@@ -753,6 +767,7 @@ def train(
             "train_l_consistency_mse": mean_train_mse,
             "train_l_consistency_soft": mean_train_soft,
             "soft_penalty_reduction": soft_penalty_reduction,
+            "hypo_penalty": float(hypo_penalty),
         }
 
         if run_validation:
@@ -904,6 +919,12 @@ def main():
         default=os.environ.get("SOFT_PENALTY_REDUCTION", "sum"),
         help="Reduction for Eq. 9 soft floor barrier ('sum' preserves baseline; 'mean' matches MSE normalization)",
     )
+    parser.add_argument(
+        "--hypo-penalty",
+        type=float,
+        default=float(os.environ.get("HYPO_PENALTY", "2.0")),
+        help="Fit loss penalty multiplier for under-predicting hypoglycemia (y_true <= 70, y_sim > y_true)",
+    )
     args = parser.parse_args()
 
     train(
@@ -923,6 +944,7 @@ def main():
         force_cache_rebuild=args.force_rebuild,
         preload_ram=not args.no_preload_ram,
         soft_penalty_reduction=args.soft_penalty_reduction,
+        hypo_penalty=args.hypo_penalty,
     )
 
 
